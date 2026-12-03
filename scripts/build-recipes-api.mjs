@@ -44,6 +44,10 @@ import {
   pdRoleParallelism,
   resolveCommand,
   computeDockerMeta,
+  hardwareInstall,
+  hwPipOverride,
+  isPipInstallAvailable,
+  resolveInstall,
   buildDockerRun,
   buildDockerArgv,
   nodesForStrategy,
@@ -522,20 +526,40 @@ if (schemaFailures.length) {
   throw new Error(`Recipes don't match the schema (SCHEMA.md, /recipe.schema.json):\n  ${schemaFailures.join("\n  ")}`);
 }
 
-// The promoted checkpoint is the only variant in this file, under the key `default`.
-function contextForPromotedVariant(entries, variantKey, allowsFeature) {
+function contextForPromotedVariants(entries, variantKeys, defaultVariant, allowsFeature) {
+  const shared = variantKeys.length > 1;
   return entries.flatMap((entry) => {
     if (!entry.when) return [entry];
     const when = { ...entry.when };
     if (when.variants?.length) {
-      if (!when.variants.includes(variantKey)) return [];
-      when.variants = ["default"];
+      const matching = when.variants.filter((key) => variantKeys.includes(key));
+      if (!matching.length) return [];
+      when.variants = shared ? matching : ["default"];
+      if (shared && matching.includes(defaultVariant) && !matching.includes("default")) {
+        when.variants.push("default");
+      }
     }
     if (when.features?.length) {
       when.features = when.features.filter(allowsFeature);
       if (!when.features.length) return [];
     }
     return [{ ...entry, when }];
+  });
+}
+
+function checkpointInstall(recipe, rendering, taxonomy) {
+  const variant = recipe.variants[rendering.variant];
+  const hwId = rendering.hardware;
+  const profile = taxonomy.hardware_profiles[hwId];
+  const ownInstall = resolveInstall(recipe, variant);
+  const hwPip = hwPipOverride(hardwareInstall(recipe, variant, profile, hwId));
+  const image = rendering.docker_image;
+  return synthesizeInstall(recipe, {
+    ...variant,
+    install: {
+      pip: isPipInstallAvailable(recipe, variant, profile, hwId) ? (hwPip ?? ownInstall.pip) : false,
+      docker: image ? { ...ownInstall.docker, command: ownInstall.docker?.command || `docker pull ${image}` } : false,
+    },
   });
 }
 
@@ -549,8 +573,8 @@ function writeRecipeJson(hfId, payload) {
   return ordered;
 }
 
-// Render one variant's full hardware × strategy matrix and write all the
-// per-resource JSON files. Returns the parent's `recommended_command` object
+// Render the hardware × strategy matrix and write all the per-resource JSON
+// files. Returns the model's `recommended_command` object
 // (the default-hardware rendering with `alternatives` path map + `by_hardware`
 // path map) or null if the variant can't be rendered on its default hardware.
 //
@@ -565,7 +589,7 @@ function writeRecipeJson(hfId, payload) {
 // The default-hw entry in `by_hardware` re-uses the legacy `/strategies/`
 // paths to avoid duplicating identical files; non-default hw entries each get
 // their own `/hw/<hw>/strategies/` subtree.
-function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxonomy) {
+function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxonomy, sharedCheckpoint = false) {
   const variant = recipe.variants?.[variantKey];
   if (!variant) return null;
   if ((recipe.meta?.tasks || []).includes("omni")) return null;
@@ -581,10 +605,10 @@ function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxo
   // recipes that explicitly opt in via `meta.hardware.<id>`. Otherwise we'd
   // emit speculative TPU commands for every NVIDIA recipe.
   const declaredHw = recipe.meta?.hardware || {};
-  // Only the parent family endpoint may offer a sibling precision. A promoted
-  // checkpoint can itself be named "default" but must keep that checkpoint.
+  // The parent can choose from the whole family. A shared checkpoint receives
+  // only the variants that serve that checkpoint.
   const isParentEndpoint = altBaseHfId === recipe.hf_id;
-  const candidates = isParentEndpoint
+  const candidates = isParentEndpoint || sharedCheckpoint
     ? Object.values(recipe.variants || {})
     : [variant];
   const compatibleHw = [...new Set(candidates.flatMap(
@@ -597,8 +621,16 @@ function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxo
   // Render every (variant × hardware) combo up front.
   const renderedByHw = {};
   for (const hwId of hwIds) {
-    const built = buildVariantRendering(recipe, variantKey, hwId, strategies, taxonomy, isParentEndpoint);
-    if (built) renderedByHw[hwId] = built;
+    const allowVariantFallback = isParentEndpoint || (sharedCheckpoint && hwId !== defaultHw);
+    const built = buildVariantRendering(recipe, variantKey, hwId, strategies, taxonomy, allowVariantFallback);
+    if (!built) continue;
+    if (sharedCheckpoint) {
+      for (const rendering of [built.recommended, ...Object.values(built.alternatives)]) {
+        const install = checkpointInstall(recipe, rendering, taxonomy);
+        if (install) rendering.install = install;
+      }
+    }
+    renderedByHw[hwId] = built;
   }
   if (!renderedByHw[defaultHw]) return null;
 
@@ -736,10 +768,9 @@ for (const file of findYamlFiles(modelsDir)) {
   // included: a recipe may default to a differently-named checkpoint (this
   // recipe's own id stays the parent path, rendered above), and that HF id
   // needs an endpoint too — a default pointing back at the parent id is caught
-  // by the collision check below. Renderings for promoted variants are gathered
-  // here and written after the parent JSON so we can store `json:` pointers in
-  // parent.variants.<v>.
-  const promotedRenderings = [];  // { variantKey, variantHfId, recommended }
+  // by the collision check below. Collect variants by checkpoint before writing
+  // the per-hardware files, which share a directory for the same model ID.
+  const checkpointVariants = new Map();
   for (const [variantKey, variantCfg] of Object.entries(r.variants || {})) {
     const variantModelId = variantCfg?.model_id;
     if (!variantModelId || typeof variantModelId !== "string" || !variantModelId.includes("/")) continue;
@@ -749,21 +780,35 @@ for (const file of findYamlFiles(modelsDir)) {
       collisionCount++;
       continue;
     }
-    const variantRecommended = renderAndWriteVariant(r, variantKey, variantModelId, strategies, taxonomy);
-    if (!variantRecommended) continue;
-    const hwId = variantRecommended.hardware;
+    if (!checkpointVariants.has(variantModelId)) checkpointVariants.set(variantModelId, []);
+    checkpointVariants.get(variantModelId).push(variantKey);
+  }
+  const promotedRenderings = [];
+  for (const [variantModelId, variantKeys] of checkpointVariants) {
+    const shared = variantKeys.length > 1;
+    const checkpoint = shared ? {
+      ...r,
+      variants: Object.fromEntries(variantKeys.map((key) => [key, r.variants[key]])),
+    } : r;
+    const primaryVariant = variantKeys.includes("default") ? "default" : variantKeys[0];
+    const recommended = renderAndWriteVariant(checkpoint, primaryVariant, variantModelId, strategies, taxonomy, shared);
+    if (!recommended) continue;
+    const variantKey = recommended.variant;
+    const variantCfg = r.variants[variantKey];
+    const hwId = recommended.hardware;
     const dockerMeta = computeDockerMeta(r, variantCfg, taxonomy.hardware_profiles[hwId], hwId);
-    promotedRenderings.push({
-      variantKey, variantModelId, recommended: variantRecommended,
-      install: variantCfg.install || !dockerMeta.dockerEnabled
-        ? synthesizeInstall(r, variantCfg, dockerMeta) : undefined,
-    });
+    const install = shared
+      ? recommended.install
+      : (variantCfg.install || !dockerMeta.dockerEnabled) ? synthesizeInstall(r, variantCfg, dockerMeta) : undefined;
+    promotedRenderings.push({ variantKey, variantKeys, variantModelId, recommended, install });
   }
 
   // Annotate parent variants with `json:` pointers so consumers can navigate.
   if (r.variants) {
-    for (const { variantKey, variantModelId } of promotedRenderings) {
-      r.variants[variantKey] = { ...r.variants[variantKey], json: `/${variantModelId}.json` };
+    for (const { variantKeys, variantModelId } of promotedRenderings) {
+      for (const variantKey of variantKeys) {
+        r.variants[variantKey] = { ...r.variants[variantKey], json: `/${variantModelId}.json` };
+      }
     }
   }
 
@@ -798,12 +843,11 @@ for (const file of findYamlFiles(modelsDir)) {
   const out = writeRecipeJson(parentHfId, r);
   recipes.push(out);
 
-  // Now write the promoted-variant JSONs. Each is a self-contained recipe
-  // shape with hf_id / model.model_id rewritten and `variants.default` set to
-  // the variant's config (model_id stripped — it's at top-level now). The
-  // sibling-variant info is lost on purpose; consumers can follow
-  // `meta.derived_from` back to the parent for the full family view.
-  for (const { variantKey, variantModelId, recommended, install } of promotedRenderings) {
+  // Each promoted checkpoint keeps its configuration under `variants.default`.
+  // If several variants serve the checkpoint, keep their original keys for the
+  // per-hardware renderings and use `default` for the primary one.
+  for (const { variantKey, variantKeys, variantModelId, recommended, install } of promotedRenderings) {
+    const shared = variantKeys.length > 1;
     const variantCfg = r.variants?.[variantKey] || {};
     const { model_id: _vMid, json: _vJson, ...variantCore } = variantCfg;
     const promoted = {
@@ -816,7 +860,13 @@ for (const file of findYamlFiles(modelsDir)) {
         base_args: variantCfg.base_args ?? r.model?.base_args,
         ...(install && { install }),
       },
-      variants: { default: variantCore },
+      variants: shared ? {
+        ...Object.fromEntries(variantKeys.map((key) => {
+          const { model_id: _modelId, json: _json, ...config } = r.variants[key];
+          return [key, config];
+        })),
+        default: variantCore,
+      } : { default: variantCore },
       recommended_command: recommended,
     };
     const model = promoted.model;
@@ -824,14 +874,17 @@ for (const file of findYamlFiles(modelsDir)) {
     if (floor && (!model.min_vllm_version || versionBelow(model.min_vllm_version, floor))) {
       model.min_vllm_version = floor;
     }
-    if (variantCfg.supported_frontends) {
+    if (!shared && variantCfg.supported_frontends) {
       model.default_frontend = resolveFrontend(r, undefined, taxonomy, variantCfg);
       for (const id of Object.keys(taxonomy.frontends)) {
         if (!isFrontendSupported(r, id, variantCfg)) model[`${id}_frontend`] = "unsupported";
       }
     }
-    const allowsFeature = (key) => isFeatureAllowedForVariant(variantCfg, key);
-    if (variantCfg.supported_features) {
+    const allowsFeature = (key) => variantKeys.some((keyForVariant) =>
+      isFeatureAllowedForVariant(r.variants[keyForVariant], key)
+    );
+    if (shared && !install) delete model.install;
+    if (variantKeys.every((key) => r.variants[key].supported_features)) {
       promoted.features = Object.fromEntries(Object.entries(r.features || {}).filter(([key]) => allowsFeature(key)));
       if (r.opt_in_features) promoted.opt_in_features = r.opt_in_features.filter(allowsFeature);
       if (r.hardware_opt_in_features) {
@@ -840,7 +893,7 @@ for (const file of findYamlFiles(modelsDir)) {
       }
     }
     for (const kind of CONTEXT_KINDS) {
-      if (r[kind]) promoted[kind] = contextForPromotedVariant(r[kind], variantKey, allowsFeature);
+      if (r[kind]) promoted[kind] = contextForPromotedVariants(r[kind], variantKeys, variantKey, allowsFeature);
     }
     writeRecipeJson(variantModelId, promoted);
     promotedIndexEntries.push({

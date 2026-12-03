@@ -482,24 +482,44 @@ function queryFor(r) {
 }
 
 test("promoted JSON describes the checkpoint at its own URL", () => {
+  const exported = new Set();
   for (const { json, derived_from } of readJson("models.json")) {
     if (!derived_from) continue;
     const checkpoint = readJson(json.slice(1));
     const variant = checkpoint.variants.default;
     const parent = readJson(`${derived_from}.json`);
+    const key = JSON.stringify([derived_from, json]);
+    assert.ok(!exported.has(key), `duplicate checkpoint at ${json}`);
+    exported.add(key);
+    const sourceVariants = Object.entries(parent.variants).filter(([, config]) => config.json === json);
+    const shared = sourceVariants.length > 1;
+    if (shared) {
+      for (const [name, { model_id: _id, json: _json, ...config }] of sourceVariants) {
+        assert.deepEqual(checkpoint.variants[name], config, json);
+      }
+      for (const [hw, hwPath] of Object.entries(parent.recommended_command?.by_hardware || {})) {
+        const parentRendering = readJson(hwPath.slice(1));
+        if (sourceVariants.some(([name]) => name === parentRendering.variant)) {
+          assert.ok(checkpoint.recommended_command.by_hardware[hw], `${json} lacks ${hw}`);
+        }
+      }
+    }
     if (variant.base_args) assert.deepEqual(checkpoint.model.base_args, variant.base_args, json);
     if (variant.min_vllm_version) {
       assert.ok(!versionBelow(checkpoint.model.min_vllm_version, variant.min_vllm_version), json);
     }
-    if (variant.supported_frontends) {
+    if (!shared && variant.supported_frontends) {
       assert.equal(checkpoint.model.default_frontend, resolveFrontend(parent, undefined, taxonomy, variant), json);
       for (const id of Object.keys(taxonomy.frontends)) {
         assert.equal(isFrontendSupported(checkpoint, id), isFrontendSupported(parent, id, variant), json);
       }
     }
-    if (variant.supported_features) {
-      const expected = Object.keys(parent.features || {}).filter((f) => variant.supported_features.includes(f));
-      assert.deepEqual(Object.keys(checkpoint.features || {}), expected, json);
+    const variants = shared ? sourceVariants.map(([, config]) => config) : [variant];
+    if (variants.every((config) => config.supported_features)) {
+      const expectedFeatures = Object.keys(parent.features || {}).filter((feature) =>
+        variants.some((config) => config.supported_features.includes(feature))
+      );
+      assert.deepEqual(Object.keys(checkpoint.features || {}), expectedFeatures, json);
     }
     assert.deepEqual(validateContextEntries(checkpoint), [], json);
   }
